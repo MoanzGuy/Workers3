@@ -1,91 +1,54 @@
 
-name: Build Android APK
+name: DUTA Genetic APK
 
 on:
   workflow_dispatch:
+    inputs:
+      jobId:
+        description: "Build job ID dari bot"
+        required: true
+        type: string
+      userId:
+        description: "Telegram user ID"
+        required: true
+        type: string
+      payload:
+        description: "JSON payload build"
+        required: true
+        type: string
 
 permissions:
   contents: read
 
-concurrency:
-  group: android-build-${{ github.ref }}
-  cancel-in-progress: false
-
 jobs:
-  build:
+  validate:
     runs-on: ubuntu-latest
-    timeout-minutes: 35
+    timeout-minutes: 5
 
     steps:
-      - name: Checkout project
-        uses: actions/checkout@v4
-
-      - name: Setup Java
-        uses: actions/setup-java@v4
-        with:
-          distribution: temurin
-          java-version: "17"
-          cache: gradle
-
-      - name: Locate Android project
-        id: project
+      - name: Validate build request
         shell: bash
+        env:
+          JOB_ID: ${{ inputs.jobId }}
+          USER_ID: ${{ inputs.userId }}
+          PAYLOAD: ${{ inputs.payload }}
         run: |
           set -euo pipefail
 
-          ROOT="$GITHUB_WORKSPACE"
-
-          GRADLEW="$(find "$ROOT" \
-            -type f -name gradlew \
-            -not -path '*/.gradle/*' \
-            -print -quit)"
-
-          if [ -z "$GRADLEW" ]; then
-            echo "::error::gradlew tidak ditemukan."
-            echo "Pastikan repository berisi proyek Android."
+          if [[ -z "$JOB_ID" || -z "$USER_ID" || -z "$PAYLOAD" ]]; then
+            echo "::error::Input build belum lengkap."
             exit 1
           fi
 
-          ANDROID_DIR="$(dirname "$GRADLEW")"
+          python - <<'PY'
+          import json
+          import os
 
-          if [ ! -f "$ANDROID_DIR/settings.gradle" ] &&
-             [ ! -f "$ANDROID_DIR/settings.gradle.kts" ]; then
-            echo "::error::settings.gradle tidak ditemukan."
-            exit 1
-          fi
+          payload = json.loads(os.environ["PAYLOAD"])
+          if not isinstance(payload, dict):
+              raise SystemExit("Payload harus berupa objek JSON")
+          print("Payload JSON valid.")
+          PY
 
-          chmod +x "$GRADLEW"
-
-          echo "dir=$ANDROID_DIR" >> "$GITHUB_OUTPUT"
-          echo "Proyek ditemukan: $ANDROID_DIR"
-
-      - name: Build APK
-        working-directory: ${{ steps.project.outputs.dir }}
-        shell: bash
-        run: |
-          set -euo pipefail
-
-          ./gradlew --no-daemon \
-            --stacktrace \
-            assembleDebug
-
-      - name: Upload APK
-        if: success()
-        uses: actions/upload-artifact@v4
-        with:
-          name: android-debug-apk
-          path: |
-            **/build/outputs/apk/debug/*.apk
-          if-no-files-found: error
-          retention-days: 2
-
-      - name: Upload build diagnostics
-        if: failure()
-        uses: actions/upload-artifact@v4
-        with:
-          name: android-build-diagnostics
-          path: |
-            **/build/reports/**
-            **/build/outputs/logs/**
-          if-no-files-found: ignore
-          retention-days: 2
+          echo "Dispatch berhasil diterima."
+          echo "Job ID: $JOB_ID"
