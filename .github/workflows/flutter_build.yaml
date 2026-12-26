@@ -1,15 +1,16 @@
+name: Flutter Build APK
 
-name: DUZTLIFE Flutter Build APK
-
+# Input names sengaja disamakan dengan github.js -> triggerWorkflow():
+# zip_url, tag, build_type.
 on:
   workflow_dispatch:
     inputs:
       zip_url:
-        description: "URL ZIP project Flutter"
+        description: "URL ZIP project Flutter dari GitHub Release"
         required: true
         type: string
       tag:
-        description: "Build tag"
+        description: "Tag unik build"
         required: true
         type: string
       build_type:
@@ -22,333 +23,230 @@ permissions:
   contents: read
 
 concurrency:
-  group: duzt-flutter-${{ inputs.tag }}
+  group: flutter-apk-${{ inputs.tag }}
   cancel-in-progress: false
 
 jobs:
   build:
-    runs-on: ubuntu-24.04
-    timeout-minutes: 55
-
-    env:
-      GRADLE_OPTS: >-
-        -Dorg.gradle.daemon=false
-        -Dorg.gradle.jvmargs=-Xmx4g
-        -Dfile.encoding=UTF-8
-
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
     steps:
-      - name: Validate inputs
-        shell: bash
+      - name: Validasi input wajib
         env:
           ZIP_URL: ${{ inputs.zip_url }}
           BUILD_TAG: ${{ inputs.tag }}
+        shell: bash
         run: |
           set -euo pipefail
-          [[ -n "$ZIP_URL" ]] || { echo "::error::zip_url kosong"; exit 1; }
-          [[ -n "$BUILD_TAG" ]] || { echo "::error::tag kosong"; exit 1; }
+          [[ -n "$ZIP_URL" ]] || { echo "::error::Input zip_url kosong."; exit 1; }
+          [[ -n "$BUILD_TAG" ]] || { echo "::error::Input tag kosong."; exit 1; }
 
-      - name: Checkout worker
+      - name: Checkout workflow repository
         uses: actions/checkout@v4
 
-      - name: Setup Java
+      - name: Setup Java 17
         uses: actions/setup-java@v4
         with:
           distribution: temurin
           java-version: "17"
 
-      - name: Setup Flutter
+      # Keep Flutter pinned to the version expected by the bot's projects.
+      - name: Setup Flutter SDK
         uses: subosito/flutter-action@v2
         with:
           flutter-version: "3.41.9"
           channel: stable
           cache: true
 
-      - name: Download project
-        shell: bash
+      - name: Download ZIP project
         env:
           ZIP_URL: ${{ inputs.zip_url }}
+        shell: bash
         run: |
           set -euo pipefail
-          curl -fL --retry 3 --retry-delay 3 \
-            "$ZIP_URL" -o project.zip
+          curl --fail --location --retry 3 --retry-delay 2 "$ZIP_URL" --output project.zip
           test -s project.zip
-          unzip -tq project.zip
 
       - name: Extract and locate Flutter project
         id: locate
         shell: bash
         run: |
           set -euo pipefail
-
+          rm -rf workspace
           mkdir -p workspace
           unzip -q project.zip -d workspace
 
-          PUBSPEC="$(find workspace \
-            -type f \
-            -name pubspec.yaml \
-            -not -path '*/.dart_tool/*' \
-            -print -quit)"
-
+          PUBSPEC="$(find workspace -type f -name pubspec.yaml -not -path '*/.dart_tool/*' -print -quit)"
           if [[ -z "$PUBSPEC" ]]; then
-            echo "::error::pubspec.yaml tidak ditemukan."
-            find workspace -maxdepth 6 -type f | head -150
+            echo "::error::pubspec.yaml tidak ditemukan di ZIP. Periksa ZIP project Flutter."
+            echo "Isi ZIP (maksimal 120 file):"
+            find workspace -maxdepth 5 -type f | sort | head -120
             exit 1
           fi
 
           PROJECT_DIR="$(dirname "$PUBSPEC")"
-
+          echo "FLUTTER_PROJECT=$PROJECT_DIR" >> "$GITHUB_ENV"
           echo "project_dir=$PROJECT_DIR" >> "$GITHUB_OUTPUT"
-          echo "Project: $PROJECT_DIR"
+          echo "Project Flutter ditemukan: $PROJECT_DIR"
 
-      - name: Repair Gradle Kotlin and Groovy
+      - name: Repair Groovy syntax inside Kotlin DSL
         working-directory: ${{ steps.locate.outputs.project_dir }}
         shell: bash
         run: |
           set -euo pipefail
-
-          python3 <<'PY'
+          python3 - <<'PY'
           from pathlib import Path
           import re
 
-          android = Path("android")
-          if not android.exists():
-              raise SystemExit("Folder android tidak ditemukan.")
+          END = r'[ \t]*;?[ \t]*(//[^\r\n]*)?\r?$'
+          VAL = r'("[^"\r\n]*"|\'[^\'\r\n]*\'|[\w.()]+)'
+          FLAGS = {"coreLibraryDesugaringEnabled": "isCoreLibraryDesugaringEnabled",
+                   "minifyEnabled": "isMinifyEnabled", "shrinkResources": "isShrinkResources"}
+          RENAME = {"compileSdkVersion": "compileSdk", "minSdkVersion": "minSdk", "targetSdkVersion": "targetSdk"}
+          PROPS = ["multiDexEnabled", "sourceCompatibility", "targetCompatibility", "jvmTarget", "namespace",
+                   "ndkVersion", "applicationId", "versionCode", "versionName", "compileSdk", "minSdk", "targetSdk",
+                   *FLAGS, *RENAME]
 
-          def repair_kts(path):
-              text = path.read_text(encoding="utf-8")
+          def fix(m):
+              indent, key, value = m.group(1), m.group(2), m.group(3)
+              if value.startswith("'"):
+                  value = '"' + value[1:-1] + '"'
+              return f"{indent}{FLAGS.get(key, RENAME.get(key, key))} = {value}"
 
-              replacements = [
-                  (
-                      r'(?m)^(\s*)multiDexEnabled\s+true\s*;?\s*$',
-                      r'\1multiDexEnabled = true'
-                  ),
-                  (
-                      r'(?m)^(\s*)coreLibraryDesugaringEnabled\s+true\s*;?\s*$',
-                      r'\1isCoreLibraryDesugaringEnabled = true'
-                  ),
-                  (
-                      r'(?m)^(\s*)namespace\s+["\']([^"\']+)["\']\s*$',
-                      r'\1namespace = "\2"'
-                  ),
-                  (
-                      r'(?m)^(\s*)implementation\s+["\']([^"\']+)["\']\s*$',
-                      r'\1implementation("\2")'
-                  ),
-                  (
-                      r'(?m)^(\s*)coreLibraryDesugaring\s+["\']([^"\']+)["\']\s*$',
-                      r'\1coreLibraryDesugaring("\2")'
-                  ),
-                  (
-                      r'(?m)^(\s*)sourceCompatibility\s+JavaVersion\.([A-Za-z0-9_]+)\s*$',
-                      r'\1sourceCompatibility = JavaVersion.\2'
-                  ),
-                  (
-                      r'(?m)^(\s*)targetCompatibility\s+JavaVersion\.([A-Za-z0-9_]+)\s*$',
-                      r'\1targetCompatibility = JavaVersion.\2'
-                  ),
-                  (
-                      r'(?m)^(\s*)minifyEnabled\s+false\s*$',
-                      r'\1isMinifyEnabled = false'
-                  ),
-                  (
-                      r'(?m)^(\s*)shrinkResources\s+false\s*$',
-                      r'\1isShrinkResources = false'
-                  )
-              ]
-
-              for pattern, replacement in replacements:
-                  text = re.sub(pattern, replacement, text)
-
-              # Aktifkan desugaring hanya pada app Gradle.
-              if path.parent.name == "app":
-                  text = ensure_block(
-                      text,
-                      "compileOptions",
-                      "isCoreLibraryDesugaringEnabled = true"
-                  )
-
-                  text = ensure_dependency(
-                      text,
-                      'coreLibraryDesugaring("com.android.tools:desugar_jdk_libs:2.1.4")'
-                  )
-
-              path.write_text(text, encoding="utf-8")
-              print("Kotlin DSL repaired:", path)
-
-          def ensure_block(text, name, line):
-              match = re.search(
-                  r'(?m)^(\s*)' + re.escape(name) + r'\s*\{',
-                  text
-              )
-
-              if match:
-                  start = text.find("{", match.start())
-                  depth = 0
-                  end = None
-
-                  for i in range(start, len(text)):
-                      if text[i] == "{":
-                          depth += 1
-                      elif text[i] == "}":
-                          depth -= 1
-                          if depth == 0:
-                              end = i
-                              break
-
-                  if end is None:
-                      raise SystemExit("Blok Gradle tidak valid: " + name)
-
-                  body = text[start:end]
-
-                  if line in body:
-                      return text
-
-                  indent = match.group(1) + "    "
-                  return text[:end] + indent + line + "\n" + text[end:]
-
-              return text + "\n" + name + " {\n    " + line + "\n}\n"
-
-          def ensure_dependency(text, dependency):
-              if "desugar_jdk_libs" in text:
-                  return text
-
-              match = re.search(
-                  r'(?m)^(\s*)dependencies\s*\{',
-                  text
-              )
-
-              if not match:
-                  return text + "\n\ndependencies {\n    " + dependency + "\n}\n"
-
-              start = text.find("{", match.start())
-              depth = 0
-              end = None
-
-              for i in range(start, len(text)):
-                  if text[i] == "{":
-                      depth += 1
-                  elif text[i] == "}":
-                      depth -= 1
-                      if depth == 0:
-                          end = i
-                          break
-
-              if end is None:
-                  raise SystemExit("Blok dependencies tidak valid.")
-
-              return (
-                  text[:end]
-                  + match.group(1) + "    " + dependency + "\n"
-                  + text[end:]
-              )
-
-          kts_files = list(android.rglob("*.gradle.kts"))
-
-          for path in kts_files:
-              repair_kts(path)
-
-          # Groovy: hanya aktifkan desugaring pada app build.gradle.
-          groovy = android / "app" / "build.gradle"
-
-          if groovy.exists():
-              text = groovy.read_text(encoding="utf-8")
-
-              if not re.search(
-                  r'(?m)^\s*coreLibraryDesugaringEnabled\s+true\s*$',
-                  text
-              ):
-                  text = ensure_block(
-                      text,
-                      "compileOptions",
-                      "coreLibraryDesugaringEnabled true"
-                  )
-
-              if "desugar_jdk_libs" not in text:
-                  text = ensure_dependency(
-                      text,
-                      "coreLibraryDesugaring 'com.android.tools:desugar_jdk_libs:2.1.4'"
-                  )
-
-              groovy.write_text(text, encoding="utf-8")
-              print("Groovy DSL repaired:", groovy)
-
-          if not (groovy.exists() or (android / "app" / "build.gradle.kts").exists()):
-              raise SystemExit("Gradle app tidak ditemukan.")
-
-          print("Gradle repair selesai.")
+          for p in Path("android").rglob("*.gradle.kts"):
+              old = p.read_text(encoding="utf-8")
+              s = re.sub(r'(?m)^([ \t]*)(' + "|".join(PROPS) + r')(?:[ \t]*=[ \t]*|[ \t]+)' + VAL + END, fix, old)
+              s = re.sub(r'(?m)^([ \t]*)(implementation|coreLibraryDesugaring)[ \t]+["\']([^"\'\r\n]+)["\']' + END,
+                         lambda m: f'{m.group(1)}{m.group(2)}("{m.group(3)}")', s)
+              if s != old:
+                  p.write_text(s, encoding="utf-8")
+                  print("Sintaks Kotlin DSL diperbaiki:", p)
           PY
 
-      - name: Verify Gradle syntax
+      - name: Repair Android desugaring (Groovy + Kotlin DSL)
         working-directory: ${{ steps.locate.outputs.project_dir }}
         shell: bash
         run: |
           set -euo pipefail
+          python3 - <<'PY'
+          from pathlib import Path
+          import re
 
-          if [[ -f android/app/build.gradle.kts ]]; then
-            if grep -nE '^[[:space:]]*(multiDexEnabled|coreLibraryDesugaringEnabled)[[:space:]]+true' android/app/build.gradle.kts; then
-              echo "::error::Sintaks Groovy masih ditemukan dalam Kotlin DSL."
-              exit 1
-            fi
-          fi
+          app_dir = Path("android/app")
+          candidates = [app_dir / "build.gradle", app_dir / "build.gradle.kts"]
+          dep_groovy = "coreLibraryDesugaring 'com.android.tools:desugar_jdk_libs:2.1.4'"
+          dep_kts = 'coreLibraryDesugaring("com.android.tools:desugar_jdk_libs:2.1.4")'
 
-          echo "Gradle syntax check passed."
+          def matching_brace(text, opening):
+              depth = 0
+              quote = None
+              escaped = False
+              for i in range(opening, len(text)):
+                  ch = text[i]
+                  if quote:
+                      if escaped:
+                          escaped = False
+                      elif ch == "\\":
+                          escaped = True
+                      elif ch == quote:
+                          quote = None
+                      continue
+                  if ch in ("'", '"'):
+                      quote = ch
+                  elif ch == "{":
+                      depth += 1
+                  elif ch == "}":
+                      depth -= 1
+                      if depth == 0:
+                          return i
+              return None
 
-      - name: Flutter doctor
-        run: flutter doctor -v
+          def add_to_block(text, block_name, line):
+              m = re.search(r'(?m)^\s*' + re.escape(block_name) + r'\s*\{', text)
+              if not m:
+                  return text + f"\n{block_name} {{\n    {line}\n}}\n"
+              opening = text.find("{", m.start())
+              closing = matching_brace(text, opening)
+              if closing is None:
+                  raise SystemExit(f"Blok {block_name} tidak valid / kurung kurawal tidak berpasangan.")
+              if line.split("(")[0].split()[0] in text[opening:closing]:
+                  return text
+              indent_match = re.search(r'(?m)^(\s*)\S', text[opening+1:closing])
+              indent = (indent_match.group(1) if indent_match else "    ")
+              return text[:closing] + indent + line + "\n" + text[closing:]
 
-      - name: Flutter pub get
+          found = False
+          for p in candidates:
+              if not p.exists():
+                  continue
+              found = True
+              s = p.read_text(encoding="utf-8")
+              is_kts = p.suffix == ".kts"
+
+              if is_kts:
+                  s = re.sub(r'(?m)^(\s*)coreLibraryDesugaringEnabled\s+true\s*$', r'\1isCoreLibraryDesugaringEnabled = true', s)
+                  s = re.sub(r'(?m)^(\s*)multiDexEnabled\s+true\s*$', r'\1multiDexEnabled = true', s)
+                  if not re.search(r'(?m)^\s*isCoreLibraryDesugaringEnabled\s*=\s*true\s*$', s):
+                      if re.search(r'(?m)^\s*compileOptions\s*\{', s):
+                          s = add_to_block(s, "compileOptions", "isCoreLibraryDesugaringEnabled = true")
+                      else:
+                          s = add_to_block(s, "android", "compileOptions {\n        sourceCompatibility = JavaVersion.VERSION_17\n        targetCompatibility = JavaVersion.VERSION_17\n        isCoreLibraryDesugaringEnabled = true\n    }")
+                  if "desugar_jdk_libs" not in s:
+                      s = add_to_block(s, "dependencies", dep_kts)
+              else:
+                  if not re.search(r'(?m)^\s*coreLibraryDesugaringEnabled\s+true\s*$', s):
+                      if re.search(r'(?m)^\s*compileOptions\s*\{', s):
+                          s = add_to_block(s, "compileOptions", "coreLibraryDesugaringEnabled true")
+                      else:
+                          s = add_to_block(s, "android", "compileOptions {\n        sourceCompatibility JavaVersion.VERSION_1_8\n        targetCompatibility JavaVersion.VERSION_1_8\n        coreLibraryDesugaringEnabled true\n    }")
+                  if "desugar_jdk_libs" not in s:
+                      s = add_to_block(s, "dependencies", dep_groovy)
+
+              p.write_text(s, encoding="utf-8")
+              print(f"Desugaring diperiksa: {p}")
+
+          if not found:
+              raise SystemExit("android/app/build.gradle atau build.gradle.kts tidak ditemukan.")
+          PY
+      # gradle.properties di HOME mengalahkan milik project (template Flutter minta -Xmx8G).
+      - name: Batasi memori Gradle
+        shell: bash
+        run: |
+          mkdir -p "$HOME/.gradle"
+          cat > "$HOME/.gradle/gradle.properties" <<'PROPS'
+          org.gradle.jvmargs=-Xmx3g -XX:MaxMetaspaceSize=1g -Dfile.encoding=UTF-8
+          org.gradle.daemon=false
+          org.gradle.workers.max=2
+          kotlin.compiler.execution.strategy=in-process
+          PROPS
+
+      - name: Flutter dependencies
         working-directory: ${{ steps.locate.outputs.project_dir }}
         shell: bash
         run: |
           set -euo pipefail
+          flutter --version
           flutter pub get
 
       - name: Build APK
         working-directory: ${{ steps.locate.outputs.project_dir }}
-        shell: bash
         env:
           BUILD_TYPE: ${{ inputs.build_type }}
-        run: |
-          set -euo pipefail
-
-          if [[ "$BUILD_TYPE" == "debug" ]]; then
-            flutter build apk --debug --no-pub
-          else
-            flutter build apk --release --no-pub
-          fi
-
-      - name: Collect APK
-        id: collect
-        working-directory: ${{ steps.locate.outputs.project_dir }}
         shell: bash
         run: |
           set -euo pipefail
-
-          APK="$(find build/app/outputs/flutter-apk \
-            -maxdepth 1 -type f -name '*.apk' \
-            -print -quit)"
-
-          if [[ -z "$APK" ]]; then
-            echo "::error::APK tidak ditemukan setelah build."
-            exit 1
+          MODE=release
+          [[ "$BUILD_TYPE" == "debug" ]] && MODE=debug
+          if ! flutter build apk --$MODE; then
+            echo "Percobaan pertama gagal, ulang sekali lagi..."
+            sleep 15
+            flutter build apk --$MODE
           fi
-
-          mkdir -p "$GITHUB_WORKSPACE/apk_output"
-          cp "$APK" "$GITHUB_WORKSPACE/apk_output/app.apk"
-
-          echo "APK berhasil dikumpulkan."
 
       - name: Upload APK artifact
         uses: actions/upload-artifact@v4
         with:
           name: apk-${{ inputs.tag }}
-          path: apk_output/app.apk
+          path: ${{ steps.locate.outputs.project_dir }}/build/app/outputs/flutter-apk/*.apk
           if-no-files-found: error
           retention-days: 1
-
-      - name: Build diagnostics
-        if: failure()
-        shell: bash
-        run: |
-          echo "Build Flutter gagal."
-          echo "Periksa error Gradle, Kotlin DSL, dan dependency pada log."
