@@ -1,110 +1,283 @@
+
 name: Flutter Build APK
 
-# Ditrigger oleh bot Telegram (Tirzz Build Bot) lewat workflow_dispatch.
-# Input dikirim oleh server.js -> triggerWorkflow(). Simpan file ini di repo target
-# (GITHUB_OWNER/GITHUB_REPO di .env bot) pada path: .github/workflows/flutter_build.yml
+# Input disesuaikan dengan github.js -> triggerWorkflow()
 on:
   workflow_dispatch:
     inputs:
       zip_url:
-        description: "URL ZIP project Flutter (GitHub Release asset)"
+        description: "URL ZIP project Flutter"
         required: true
         type: string
       tag:
-        description: "Tag unik build (dipakai untuk nama artifact & release cleanup)"
+        description: "Tag unik build"
         required: true
         type: string
       build_type:
-        description: "Mode build: debug atau release"
+        description: "debug atau release"
         required: false
         default: "release"
         type: string
 
+permissions:
+  contents: read
+
+concurrency:
+  group: flutter-apk-${{ inputs.tag }}
+  cancel-in-progress: false
+
 jobs:
   build:
     runs-on: ubuntu-latest
-    timeout-minutes: 30
-    steps:
-      - name: Checkout repo
-        uses: actions/checkout@v4
+    timeout-minutes: 40
 
+    steps:
       - name: Validasi input wajib
+        env:
+          ZIP_URL: ${{ inputs.zip_url }}
+          BUILD_TAG: ${{ inputs.tag }}
+        shell: bash
         run: |
-          if [ -z "${{ inputs.zip_url }}" ]; then
-            echo "::error::Input zip_url kosong."
-            exit 1
-          fi
-          if [ -z "${{ inputs.tag }}" ]; then
-            echo "::error::Input tag kosong."
-            exit 1
-          fi
+          set -euo pipefail
+          [[ -n "$ZIP_URL" ]] || { echo "::error::Input zip_url kosong."; exit 1; }
+          [[ -n "$BUILD_TAG" ]] || { echo "::error::Input tag kosong."; exit 1; }
+
+      - name: Checkout workflow repository
+        uses: actions/checkout@v4
 
       - name: Setup Java 17
         uses: actions/setup-java@v4
         with:
-          distribution: "temurin"
+          distribution: temurin
           java-version: "17"
 
-      # PENTING — JANGAN naikkan versi ini ke >= 3.44 kecuali font_awesome_flutter
-      # di project kamu sudah di-upgrade ke v11+. Flutter 3.44 menjadikan class
-      # IconData "final" (tidak bisa di-extend), yang membuat font_awesome_flutter
-      # versi lama (mis. 10.12.0) gagal compile dengan error:
-      #   "The class 'IconData' can't be extended outside of its library
-      #    because it's a final class."
-      # 3.41.x adalah rilis stabil terakhir SEBELUM breaking change tersebut.
-      - name: Setup Flutter SDK (pinned 3.41.x, sebelum breaking change IconData final)
+      - name: Setup Flutter SDK
         uses: subosito/flutter-action@v2
         with:
           flutter-version: "3.41.9"
-          channel: "stable"
+          channel: stable
           cache: true
 
       - name: Download ZIP project
         env:
           ZIP_URL: ${{ inputs.zip_url }}
-        run: curl -L --fail -o project.zip "$ZIP_URL"
-
-      - name: Extract ZIP
+        shell: bash
         run: |
-          rm -rf project
-          mkdir -p project
-          unzip -q project.zip -d project
+          set -euo pipefail
+          curl --fail --location --retry 3 --retry-delay 2 "$ZIP_URL" --output project.zip
+          test -s project.zip
 
-          # Kalau isi ZIP cuma 1 folder pembungkus di root, naikkan isinya
-          shopt -s nullglob dotglob
-          entries=(project/*/)
-          if [ "${#entries[@]}" -eq 1 ] && [ -f "${entries[0]}pubspec.yaml" ]; then
-            tmp=$(mktemp -d)
-            mv "${entries[0]}"* "$tmp"/
-            rm -rf project
-            mv "$tmp" project
-          fi
-
-      - name: Validasi pubspec.yaml
+      - name: Extract and locate Flutter project
+        id: locate
+        shell: bash
         run: |
-          if [ ! -f project/pubspec.yaml ]; then
-            echo "::error::pubspec.yaml tidak ditemukan di dalam ZIP. Pastikan ZIP berisi project Flutter yang valid (pubspec.yaml di root project)."
+          set -euo pipefail
+          rm -rf workspace
+          mkdir -p workspace
+          unzip -q project.zip -d workspace
+
+          PUBSPEC="$(find workspace -type f -name pubspec.yaml -not -path '*/.dart_tool/*' -print -quit)"
+
+          if [[ -z "$PUBSPEC" ]]; then
+            echo "::error::pubspec.yaml tidak ditemukan di ZIP."
+            find workspace -maxdepth 5 -type f | sort | head -120
             exit 1
           fi
 
-      - name: Flutter pub get
-        working-directory: project
-        run: flutter pub get
+          PROJECT_DIR="$(dirname "$PUBSPEC")"
+          echo "FLUTTER_PROJECT=$PROJECT_DIR" >> "$GITHUB_ENV"
+          echo "project_dir=$PROJECT_DIR" >> "$GITHUB_OUTPUT"
+          echo "Project Flutter ditemukan: $PROJECT_DIR"
+
+      - name: Repair Android desugaring (Groovy + Kotlin DSL)
+        working-directory: ${{ steps.locate.outputs.project_dir }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          from pathlib import Path
+          import re
+
+          app_dir = Path("android/app")
+          candidates = [
+              app_dir / "build.gradle",
+              app_dir / "build.gradle.kts"
+          ]
+
+          dep_groovy = "coreLibraryDesugaring 'com.android.tools:desugar_jdk_libs:2.1.4'"
+          dep_kts = 'coreLibraryDesugaring("com.android.tools:desugar_jdk_libs:2.1.4")'
+
+          def matching_brace(text, opening):
+              depth = 0
+              quote = None
+              escaped = False
+
+              for i in range(opening, len(text)):
+                  ch = text[i]
+
+                  if quote:
+                      if escaped:
+                          escaped = False
+                      elif ch == "\\":
+                          escaped = True
+                      elif ch == quote:
+                          quote = None
+                      continue
+
+                  if ch in ("'", '"'):
+                      quote = ch
+                  elif ch == "{":
+                      depth += 1
+                  elif ch == "}":
+                      depth -= 1
+                      if depth == 0:
+                          return i
+
+              return None
+
+          def add_to_block(text, block_name, line):
+              m = re.search(
+                  r'(?m)^\s*' + re.escape(block_name) + r'\s*\{',
+                  text
+              )
+
+              if not m:
+                  return text + f"\n{block_name} {{\n    {line}\n}}\n"
+
+              opening = text.find("{", m.start())
+              closing = matching_brace(text, opening)
+
+              if closing is None:
+                  raise SystemExit(
+                      f"Blok {block_name} tidak valid."
+                  )
+
+              if line.split("(")[0].split()[0] in text[opening:closing]:
+                  return text
+
+              indent_match = re.search(
+                  r'(?m)^(\s*)\S',
+                  text[opening+1:closing]
+              )
+
+              indent = indent_match.group(1) if indent_match else "    "
+
+              return (
+                  text[:closing]
+                  + indent + line + "\n"
+                  + text[closing:]
+              )
+
+          found = False
+
+          for p in candidates:
+              if not p.exists():
+                  continue
+
+              found = True
+              s = p.read_text(encoding="utf-8")
+              is_kts = p.suffix == ".kts"
+
+              if is_kts:
+                  s = re.sub(
+                      r'(?m)^(\s*)coreLibraryDesugaringEnabled\s+true\s*$',
+                      r'\1isCoreLibraryDesugaringEnabled = true',
+                      s
+                  )
+
+                  if not re.search(
+                      r'(?m)^\s*isCoreLibraryDesugaringEnabled\s*=\s*true\s*$',
+                      s
+                  ):
+                      if re.search(r'(?m)^\s*compileOptions\s*\{', s):
+                          s = add_to_block(
+                              s,
+                              "compileOptions",
+                              "isCoreLibraryDesugaringEnabled = true"
+                          )
+                      else:
+                          s = add_to_block(
+                              s,
+                              "android",
+                              """compileOptions {
+                                  sourceCompatibility = JavaVersion.VERSION_17
+                                  targetCompatibility = JavaVersion.VERSION_17
+                                  isCoreLibraryDesugaringEnabled = true
+                              }"""
+                          )
+
+                  if "desugar_jdk_libs" not in s:
+                      s = add_to_block(
+                          s,
+                          "dependencies",
+                          dep_kts
+                      )
+
+              else:
+                  if not re.search(
+                      r'(?m)^\s*coreLibraryDesugaringEnabled\s+true\s*$',
+                      s
+                  ):
+                      if re.search(r'(?m)^\s*compileOptions\s*\{', s):
+                          s = add_to_block(
+                              s,
+                              "compileOptions",
+                              "coreLibraryDesugaringEnabled true"
+                          )
+                      else:
+                          s = add_to_block(
+                              s,
+                              "android",
+                              """compileOptions {
+                                  sourceCompatibility JavaVersion.VERSION_1_8
+                                  targetCompatibility JavaVersion.VERSION_1_8
+                                  coreLibraryDesugaringEnabled true
+                              }"""
+                          )
+
+                  if "desugar_jdk_libs" not in s:
+                      s = add_to_block(
+                          s,
+                          "dependencies",
+                          dep_groovy
+                      )
+
+              p.write_text(s, encoding="utf-8")
+              print(f"Desugaring diperiksa: {p}")
+
+          if not found:
+              raise SystemExit(
+                  "android/app/build.gradle atau build.gradle.kts tidak ditemukan."
+              )
+          PY
+
+      - name: Flutter dependencies
+        working-directory: ${{ steps.locate.outputs.project_dir }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          flutter --version
+          flutter pub get
 
       - name: Build APK
-        working-directory: project
+        working-directory: ${{ steps.locate.outputs.project_dir }}
+        env:
+          BUILD_TYPE: ${{ inputs.build_type }}
+        shell: bash
         run: |
-          if [ "${{ inputs.build_type }}" = "debug" ]; then
+          set -euo pipefail
+
+          if [[ "$BUILD_TYPE" == "debug" ]]; then
             flutter build apk --debug
           else
             flutter build apk --release
           fi
 
-      - name: Upload APK sebagai artifact
+      - name: Upload APK artifact
         if: always()
         uses: actions/upload-artifact@v4
         with:
           name: apk-${{ inputs.tag }}
-          path: project/build/app/outputs/flutter-apk/*.apk
-          if-no-files-found: warn
+          path: ${{ steps.locate.outputs.project_dir }}/build/app/outputs/flutter-apk/*.apk
+          if-no-files-found: error
           retention-days: 1
