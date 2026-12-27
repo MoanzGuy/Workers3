@@ -1,0 +1,220 @@
+
+name: Unity Android Build Worker
+
+on:
+  workflow_dispatch:
+    inputs:
+      job_id:
+        description: "ID pekerjaan build"
+        required: true
+        type: string
+      project_zip_path:
+        description: "Lokasi ZIP di folder incoming"
+        required: true
+        default: "incoming/game-project.zip"
+        type: string
+      build_name:
+        description: "Nama hasil build"
+        required: true
+        default: "GameBuild"
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: unity-build-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  unity-android:
+    name: Unity Android APK
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          lfs: true
+          fetch-depth: 1
+
+      - name: Validate inputs and license
+        shell: bash
+        env:
+          ZIP_PATH: ${{ inputs.project_zip_path }}
+          JOB_ID: ${{ inputs.job_id }}
+          BUILD_NAME: ${{ inputs.build_name }}
+        run: |
+          set -euo pipefail
+
+          if [[ -z "$JOB_ID" ]]; then
+            echo "::error::Job ID kosong."
+            exit 1
+          fi
+
+          if [[ ! "$ZIP_PATH" =~ ^incoming/[A-Za-z0-9._/-]+\.zip$ ]]; then
+            echo "::error::ZIP harus berada di folder incoming dan berakhiran .zip."
+            exit 1
+          fi
+
+          if [[ "$ZIP_PATH" == *".."* ]]; then
+            echo "::error::Path ZIP tidak valid."
+            exit 1
+          fi
+
+          if [[ ! -f "$ZIP_PATH" ]]; then
+            echo "::error::File ZIP tidak ditemukan: $ZIP_PATH"
+            exit 1
+          fi
+
+          if [[ -z "$BUILD_NAME" ]]; then
+            echo "::error::Nama build kosong."
+            exit 1
+          fi
+
+          if [[ -z "${{ secrets.UNITY_LICENSE }}" ||
+                -z "${{ secrets.UNITY_EMAIL }}" ||
+                -z "${{ secrets.UNITY_PASSWORD }}" ]]; then
+            echo "::error::Unity license secrets belum lengkap."
+            exit 1
+          fi
+
+          echo "Job ID: $JOB_ID"
+          echo "ZIP: $ZIP_PATH"
+          echo "Input berhasil diperiksa."
+
+      - name: Extract and validate Unity project
+        id: project
+        shell: bash
+        env:
+          ZIP_PATH: ${{ inputs.project_zip_path }}
+        run: |
+          set -euo pipefail
+
+          mkdir -p unity-source
+
+          python3 - <<'PY'
+          import os
+          import sys
+          import zipfile
+          from pathlib import PurePosixPath
+
+          archive = os.environ["ZIP_PATH"]
+          destination = os.path.abspath("unity-source")
+
+          with zipfile.ZipFile(archive) as z:
+              for item in z.infolist():
+                  name = item.filename.replace("\\", "/")
+                  path = PurePosixPath(name)
+
+                  if path.is_absolute() or ".." in path.parts:
+                      sys.exit("ZIP berisi path yang tidak aman.")
+
+                  mode = item.external_attr >> 16
+                  if mode and (mode & 0o170000) == 0o120000:
+                      sys.exit("ZIP berisi symbolic link yang tidak diizinkan.")
+
+                  target = os.path.abspath(os.path.join(destination, *path.parts))
+                  if os.path.commonpath([destination, target]) != destination:
+                      sys.exit("Path ZIP keluar dari folder tujuan.")
+
+              z.extractall(destination)
+
+          print("ZIP berhasil diekstrak.")
+          PY
+
+          PROJECT_FILE="$(find unity-source -type f -path '*/ProjectSettings/ProjectVersion.txt' -print -quit)"
+
+          if [[ -z "$PROJECT_FILE" ]]; then
+            echo "::error::ProjectSettings/ProjectVersion.txt tidak ditemukan."
+            exit 1
+          fi
+
+          PROJECT_DIR="$(dirname "$(dirname "$PROJECT_FILE")")"
+          PROJECT_DIR="$(dirname "$PROJECT_DIR")"
+
+          if [[ ! -d "$PROJECT_DIR/Assets" || ! -d "$PROJECT_DIR/Packages" ]]; then
+            echo "::error::Folder Assets atau Packages tidak ditemukan."
+            exit 1
+          fi
+
+          echo "project_path=$PROJECT_DIR" >> "$GITHUB_OUTPUT"
+          echo "Project ditemukan: $PROJECT_DIR"
+
+      - name: Prepare Unity build
+        run: |
+          echo "=================================="
+          echo "UNITY ANDROID BUILD WORKER"
+          echo "Job: ${{ inputs.job_id }}"
+          echo "Build: ${{ inputs.build_name }}"
+          echo "Target: Android APK"
+          echo "=================================="
+
+      - name: Cache Unity Library
+        uses: actions/cache@v4
+        with:
+          path: ${{ steps.project.outputs.project_path }}/Library
+          key: UnityLibrary-Android-${{ hashFiles('incoming/**') }}
+          restore-keys: |
+            UnityLibrary-Android-
+
+      - name: Build Android APK
+        uses: game-ci/unity-builder@v4
+        env:
+          UNITY_LICENSE: ${{ secrets.UNITY_LICENSE }}
+          UNITY_EMAIL: ${{ secrets.UNITY_EMAIL }}
+          UNITY_PASSWORD: ${{ secrets.UNITY_PASSWORD }}
+        with:
+          projectPath: ${{ steps.project.outputs.project_path }}
+          unityVersion: auto
+          targetPlatform: Android
+          androidExportType: androidPackage
+          buildName: ${{ inputs.build_name }}
+          buildsPath: build
+          allowDirtyBuild: true
+
+      - name: Check APK output
+        if: success()
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          APK="$(find build -type f -name '*.apk' -print -quit)"
+
+          if [[ -z "$APK" ]]; then
+            echo "::error::Build selesai tetapi file APK tidak ditemukan."
+            exit 1
+          fi
+
+          echo "APK berhasil dibuat: $APK"
+          ls -lh "$APK"
+
+      - name: Upload APK artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: Unity-APK-${{ inputs.job_id }}
+          path: build/**/*.apk
+          if-no-files-found: warn
+          retention-days: 7
+
+      - name: Build summary
+        if: always()
+        shell: bash
+        run: |
+          {
+            echo "## Unity Build Worker"
+            echo ""
+            echo "- Job ID: ${{ inputs.job_id }}"
+            echo "- Target: Android APK"
+            echo "- Project ZIP: ${{ inputs.project_zip_path }}"
+            echo "- Build name: ${{ inputs.build_name }}"
+            echo "- Status: ${{ job.status }}"
+            echo ""
+            if [[ "${{ job.status }}" == "success" ]]; then
+              echo "Build berhasil. Periksa bagian Artifacts untuk mengunduh APK."
+            else
+              echo "Build gagal. Periksa log langkah yang berwarna merah."
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
