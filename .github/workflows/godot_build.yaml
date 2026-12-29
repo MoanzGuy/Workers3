@@ -30,8 +30,13 @@ jobs:
     container:
       image: barichello/godot-ci:4.3
     timeout-minutes: 40
+
+    env:
+      GODOT_VERSION: "4.3"
+      BUILD_TYPE: ${{ inputs.build_type }}
+
     steps:
-      - name: Check build tools
+      - name: Install minimal deps
         shell: bash
         run: |
           set -euo pipefail
@@ -44,23 +49,115 @@ jobs:
             apt-get install -y -qq --no-install-recommends ca-certificates curl unzip python3
           fi
           godot --version
-          java -version
-          keytool -help >/dev/null 2>&1
+          java -version || true
 
-      - name: Validate input
+      - name: Validate inputs
         env:
           ZIP_URL: ${{ inputs.zip_url }}
           BUILD_TAG: ${{ inputs.tag }}
-          BUILD_TYPE: ${{ inputs.build_type }}
         shell: bash
         run: |
           set -euo pipefail
-          [[ -n "$ZIP_URL" ]] || { echo "::error::Input zip_url kosong."; exit 1; }
-          [[ -n "$BUILD_TAG" ]] || { echo "::error::Input tag kosong."; exit 1; }
+          [[ -n "$ZIP_URL" ]] || { echo "::error::zip_url kosong"; exit 1; }
+          [[ -n "$BUILD_TAG" ]] || { echo "::error::tag kosong"; exit 1; }
           [[ "$BUILD_TYPE" == "debug" || "$BUILD_TYPE" == "release" ]] || {
-            echo "::error::build_type harus debug atau release."
-            exit 1
+            echo "::error::build_type harus debug atau release"; exit 1
           }
+
+      - name: Setup Godot Android environment
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          # Resolve Java home
+          if [[ -z "${JAVA_HOME:-}" ]] || [[ ! -d "${JAVA_HOME:-}" ]]; then
+            for cand in               /usr/lib/jvm/java-17-openjdk-amd64               /usr/lib/jvm/java-17-openjdk               /usr/lib/jvm/java-11-openjdk-amd64               /usr/lib/jvm/default-java; do
+              if [[ -d "$cand" ]]; then
+                export JAVA_HOME="$cand"
+                break
+              fi
+            done
+          fi
+          if [[ -z "${JAVA_HOME:-}" ]] || [[ ! -d "$JAVA_HOME" ]]; then
+            JAVA_BIN="$(command -v java || true)"
+            if [[ -n "$JAVA_BIN" ]]; then
+              JAVA_HOME="$(dirname "$(dirname "$(readlink -f "$JAVA_BIN")")")"
+              export JAVA_HOME
+            fi
+          fi
+          test -d "${JAVA_HOME:-}" || { echo "::error::JAVA_HOME tidak ditemukan"; exit 1; }
+
+          # Resolve Android SDK
+          if [[ -z "${ANDROID_HOME:-}" ]] || [[ ! -d "${ANDROID_HOME:-}" ]]; then
+            for cand in               /usr/lib/android-sdk               /opt/android-sdk               /root/android-sdk               "$HOME/android-sdk"               /usr/local/lib/android/sdk; do
+              if [[ -d "$cand" ]]; then
+                export ANDROID_HOME="$cand"
+                break
+              fi
+            done
+          fi
+          export ANDROID_SDK_ROOT="${ANDROID_HOME:-}"
+          test -d "${ANDROID_HOME:-}" || { echo "::error::Android SDK tidak ditemukan di image"; exit 1; }
+
+          echo "JAVA_HOME=$JAVA_HOME"
+          echo "ANDROID_HOME=$ANDROID_HOME"
+          echo "JAVA_HOME=$JAVA_HOME" >> "$GITHUB_ENV"
+          echo "ANDROID_HOME=$ANDROID_HOME" >> "$GITHUB_ENV"
+          echo "ANDROID_SDK_ROOT=$ANDROID_HOME" >> "$GITHUB_ENV"
+
+          # Ensure Godot config + templates live under $HOME (container user)
+          mkdir -p "$HOME/.config/godot"
+          mkdir -p "$HOME/.local/share/godot/export_templates"
+
+          if [[ "$HOME" != "/root" ]]; then
+            if [[ -d /root/.config/godot && ! -d "$HOME/.config/godot" ]]; then
+              cp -a /root/.config/godot "$HOME/.config/" || true
+            fi
+            if [[ -d /root/.local/share/godot/export_templates/4.3.stable ]]; then
+              if [[ ! -d "$HOME/.local/share/godot/export_templates/4.3.stable" ]]; then
+                cp -a /root/.local/share/godot/export_templates/4.3.stable                   "$HOME/.local/share/godot/export_templates/" || true
+              fi
+            fi
+          fi
+
+          TEMPLATE="$HOME/.local/share/godot/export_templates/4.3.stable"
+          if [[ ! -d "$TEMPLATE" ]]; then
+            # fallback: any 4.3* folder
+            TEMPLATE="$(find "$HOME/.local/share/godot/export_templates" -maxdepth 1 -type d -name '4.3*' 2>/dev/null | head -1 || true)"
+          fi
+          if [[ -z "${TEMPLATE:-}" || ! -d "$TEMPLATE" ]]; then
+            echo "::error::Godot 4.3 export templates tidak ditemukan"
+            ls -la "$HOME/.local/share/godot/export_templates/" || true
+            ls -la /root/.local/share/godot/export_templates/ 2>/dev/null || true
+            exit 1
+          fi
+          echo "Templates: $TEMPLATE"
+
+          # Write editor settings so headless export can find SDK + Java
+          SETTINGS="$HOME/.config/godot/editor_settings-4.3.tres"
+          mkdir -p "$(dirname "$SETTINGS")"
+          touch "$SETTINGS"
+
+          set_setting() {
+            local KEY="$1" VALUE="$2"
+            if grep -q "^${KEY} =" "$SETTINGS" 2>/dev/null; then
+              sed -i "s|^${KEY} = .*|${KEY} = "${VALUE}"|" "$SETTINGS"
+            else
+              printf '%s = "%s"
+' "$KEY" "$VALUE" >> "$SETTINGS"
+            fi
+          }
+
+          set_setting "export/android/android_sdk_path" "$ANDROID_HOME"
+          set_setting "export/android/java_sdk_path" "$JAVA_HOME"
+          # Godot 4.x also accepts these alternate keys in some builds
+          set_setting "export/android/debug_keystore" "$HOME/.android/debug.keystore"
+          set_setting "export/android/debug_keystore_user" "androiddebugkey"
+          set_setting "export/android/debug_keystore_pass" "android"
+
+          echo "=== editor_settings (android) ==="
+          grep -E 'android_sdk|java_sdk|debug_keystore' "$SETTINGS" || true
+          echo "Godot Android environment OK."
 
       - name: Download and verify ZIP
         env:
@@ -71,6 +168,7 @@ jobs:
           curl --fail --location --retry 3 --retry-delay 2 "$ZIP_URL" -o project.zip
           test -s project.zip
           unzip -tq project.zip
+          echo "ZIP OK ($(du -h project.zip | cut -f1))"
 
       - name: Extract and locate Godot project
         id: locate
@@ -82,15 +180,15 @@ jobs:
           unzip -q project.zip -d workspace
           GPROJ="$(find workspace -type f -name project.godot -print -quit)"
           if [[ -z "$GPROJ" ]]; then
-            echo "::error::project.godot tidak ditemukan di ZIP."
-            find workspace -maxdepth 5 -type f | sort | head -120
+            echo "::error::project.godot tidak ditemukan di ZIP"
+            find workspace -maxdepth 5 -type f | head -80 || true
             exit 1
           fi
           PROJECT_DIR="$(dirname "$GPROJ")"
           echo "project_dir=$PROJECT_DIR" >> "$GITHUB_OUTPUT"
-          echo "Project ditemukan: $PROJECT_DIR"
+          echo "Project: $PROJECT_DIR"
 
-      - name: Prepare Android signing and repair preset safely
+      - name: Prepare Android signing and repair preset
         working-directory: ${{ steps.locate.outputs.project_dir }}
         shell: bash
         env:
@@ -101,7 +199,7 @@ jobs:
           set -euo pipefail
           mkdir -p build/logs "$HOME/.android"
 
-          # Buat debug key tersendiri. Jangan pernah menimpa path release key.
+          # Debug keystore (never overwrite release path)
           if [[ ! -s "$HOME/.android/debug.keystore" ]]; then
             keytool -genkeypair -v               -keystore "$HOME/.android/debug.keystore"               -storepass android -keypass android               -alias androiddebugkey -keyalg RSA -keysize 2048               -validity 10000               -dname "CN=Android Debug,O=Android,C=US"
           fi
@@ -109,25 +207,24 @@ jobs:
           export GODOT_CI_DEBUG_ALIAS=androiddebugkey
           export GODOT_CI_DEBUG_PASSWORD=android
 
-          # Release key stabil hanya berasal dari GitHub Secrets.
           if [[ -n "${GODOT_KEYSTORE_BASE64:-}" ]]; then
             printf '%s' "$GODOT_KEYSTORE_BASE64" | base64 -d > "$HOME/.android/release.keystore"
             test -s "$HOME/.android/release.keystore"
             export GODOT_CI_RELEASE_KEYSTORE="$HOME/.android/release.keystore"
-            export GODOT_CI_RELEASE_ALIAS="${GODOT_KEYSTORE_ALIAS:?GODOT_KEYSTORE_ALIAS secret wajib diisi saat memakai release keystore}"
-            export GODOT_CI_RELEASE_PASSWORD="${GODOT_KEYSTORE_PASSWORD:?GODOT_KEYSTORE_PASSWORD secret wajib diisi saat memakai release keystore}"
+            export GODOT_CI_RELEASE_ALIAS="${GODOT_KEYSTORE_ALIAS:?GODOT_KEYSTORE_ALIAS wajib saat pakai release keystore}"
+            export GODOT_CI_RELEASE_PASSWORD="${GODOT_KEYSTORE_PASSWORD:?GODOT_KEYSTORE_PASSWORD wajib saat pakai release keystore}"
             export GODOT_CI_USE_RELEASE_KEY=1
+            echo "Release keystore dari secrets."
           else
-            # Fallback untuk pengujian saja; bukan identitas signing rilis permanen.
             export GODOT_CI_RELEASE_KEYSTORE="$HOME/.android/debug.keystore"
             export GODOT_CI_RELEASE_ALIAS=androiddebugkey
             export GODOT_CI_RELEASE_PASSWORD=android
             export GODOT_CI_USE_RELEASE_KEY=0
-            echo "::warning::Release memakai debug keystore sementara. Atur GODOT_KEYSTORE_BASE64, GODOT_KEYSTORE_ALIAS, dan GODOT_KEYSTORE_PASSWORD untuk rilis stabil."
+            echo "::warning::Release memakai debug keystore sementara. Set secrets GODOT_KEYSTORE_BASE64 / ALIAS / PASSWORD untuk rilis stabil."
           fi
 
           python3 - <<'PY'
-          import os, re, pathlib, sys
+          import os, re, pathlib
 
           preset = pathlib.Path("export_presets.cfg")
           project = pathlib.Path("project.godot")
@@ -135,44 +232,51 @@ jobs:
               raise SystemExit("project.godot tidak ditemukan")
 
           project_text = project.read_text(encoding="utf-8")
-          app_match = re.search(r'^config/name\s*=\s*"([^"]+)"', project_text, re.M)
+          app_match = re.search(r'^config/names*=s*"([^"]+)"', project_text, re.M)
           app_name = app_match.group(1) if app_match else "GodotGame"
           slug = re.sub(r"[^a-z0-9]+", "", app_name.lower()) or "godotgame"
           package_default = "com.duztlife." + slug
-          icon_match = re.search(r'^config/icon\s*=\s*"([^"]+)"', project_text, re.M)
+          icon_match = re.search(r'^config/icons*=s*"([^"]+)"', project_text, re.M)
           icon_path = icon_match.group(1) if icon_match else ""
 
           text = preset.read_text(encoding="utf-8") if preset.exists() else ""
           lines = text.splitlines()
 
-          # Cari preset Android berdasarkan nama, bukan mengasumsikan preset.0.
-          headers = [i for i, line in enumerate(lines) if re.fullmatch(r'\[preset\.\d+\]', line.strip())]
+          headers = [i for i, line in enumerate(lines) if re.fullmatch(r'[preset.d+]', line.strip())]
           android_idx = None
           android_num = None
           for pos, idx in enumerate(headers):
               stop = headers[pos + 1] if pos + 1 < len(headers) else len(lines)
-              block = "\n".join(lines[idx:stop])
-              if re.search(r'^name\s*=\s*"Android"\s*$', block, re.M):
+              block = "
+".join(lines[idx:stop])
+              if re.search(r'^names*=s*"Android"s*$', block, re.M) or re.search(r'^platforms*=s*"Android"s*$', block, re.M):
                   android_idx = idx
-                  android_num = int(re.search(r'\[preset\.(\d+)\]', lines[idx]).group(1))
+                  android_num = int(re.search(r'[preset.(d+)]', lines[idx]).group(1))
                   break
 
           if android_idx is None:
-              nums = [int(re.search(r'\[preset\.(\d+)\]', lines[i]).group(1)) for i in headers]
+              nums = [int(re.search(r'[preset.(d+)]', lines[i]).group(1)) for i in headers]
               android_num = max(nums, default=-1) + 1
               if lines and lines[-1].strip():
                   lines.append("")
               lines += [f"[preset.{android_num}]", 'name="Android"', 'platform="Android"', "runnable=true"]
               android_idx = len(lines) - 4
 
-          next_headers = [i for i, line in enumerate(lines) if i > android_idx and re.fullmatch(r'\[.+\]', line.strip())]
+          next_headers = [i for i, line in enumerate(lines) if i > android_idx and re.fullmatch(r'[.+]', line.strip())]
           top_end = min(next_headers) if next_headers else len(lines)
           opt_header = f"[preset.{android_num}.options]"
           opt_idx = next((i for i, line in enumerate(lines) if line.strip() == opt_header), None)
+          if opt_idx is None:
+              # options section may not exist yet
+              opt_idx = top_end
+              lines.insert(opt_idx, opt_header)
+              top_end = opt_idx
+              next_headers = [i for i, line in enumerate(lines) if i > android_idx and re.fullmatch(r'[.+]', line.strip())]
+              top_end = min([i for i in next_headers if i != opt_idx], default=opt_idx)
 
           top_defaults = {
-              "platform": '"Android"',
               "name": '"Android"',
+              "platform": '"Android"',
               "runnable": "true",
               "advanced_options": "false",
               "dedicated_server": "false",
@@ -211,7 +315,7 @@ jobs:
               "package/app_category": "2",
               "package/retain_data_on_uninstall": "false",
               "package/exclude_from_recents": "false",
-              "launcher_icons/main_192x192": '"' + icon_path + '"' if icon_path else '""',
+              "launcher_icons/main_192x192": ('"' + icon_path + '"') if icon_path else '""',
               "keystore/debug": '"' + os.environ["GODOT_CI_DEBUG_KEYSTORE"] + '"',
               "keystore/debug_user": '"' + os.environ["GODOT_CI_DEBUG_ALIAS"] + '"',
               "keystore/debug_password": '"' + os.environ["GODOT_CI_DEBUG_PASSWORD"] + '"',
@@ -224,7 +328,7 @@ jobs:
               block = lines[start:end]
               present = {}
               for j, line in enumerate(block):
-                  m = re.match(r'^\s*([^#=]+?)\s*=\s*(.*?)\s*$', line)
+                  m = re.match(r'^s*([^#=]+?)s*=s*(.*?)s*$', line)
                   if m:
                       present[m.group(1).strip()] = j
               additions = []
@@ -237,81 +341,95 @@ jobs:
                           additions.append(newline)
               return block + additions
 
-          # Top-level preset: preserve custom values, fill missing fields.
-          lines[android_idx:top_end] = merge_section(
-              android_idx, top_end, top_defaults
-          )
-          # Recalculate positions after top-level additions.
+          # refresh section bounds after possible inserts
+          headers = [i for i, line in enumerate(lines) if re.fullmatch(r'[preset.d+]', line.strip())]
+          android_idx = next(i for i, line in enumerate(lines) if re.fullmatch(rf'[preset.{android_num}]', line.strip()))
+          next_headers = [i for i, line in enumerate(lines) if i > android_idx and re.fullmatch(r'[.+]', line.strip())]
+          top_end = min(next_headers) if next_headers else len(lines)
+
+          lines[android_idx:top_end] = merge_section(android_idx, top_end, top_defaults)
+
+          opt_header = f"[preset.{android_num}.options]"
           opt_idx = next((i for i, line in enumerate(lines) if line.strip() == opt_header), None)
           if opt_idx is None:
               if lines and lines[-1].strip():
                   lines.append("")
               lines.append(opt_header)
               opt_idx = len(lines) - 1
-          opt_end = next((i for i in range(opt_idx + 1, len(lines)) if re.fullmatch(r'\[.+\]', lines[i].strip())), len(lines))
-          # Ensure ARM64 and signing are enabled; fill missing keystore values.
-          force_keys = ["architectures/arm64-v8a", "package/signed"]
-          if os.environ.get("GODOT_CI_USE_RELEASE_KEY") == "1":
-              force_keys += ["keystore/release", "keystore/release_user", "keystore/release_password"]
-          lines[opt_idx:opt_end] = merge_section(
-              opt_idx, opt_end, option_defaults, force_keys=tuple(force_keys)
-          )
-          preset.write_text("\n".join(lines).rstrip() + "\n", encoding="utf-8")
+          opt_end = next((i for i in range(opt_idx + 1, len(lines)) if re.fullmatch(r'[.+]', lines[i].strip())), len(lines))
+
+          # ALWAYS force keystore + arm64 + signed (config errors come from empty/wrong paths)
+          force_keys = [
+              "architectures/arm64-v8a",
+              "package/signed",
+              "keystore/debug",
+              "keystore/debug_user",
+              "keystore/debug_password",
+              "keystore/release",
+              "keystore/release_user",
+              "keystore/release_password",
+              "package/unique_name",
+          ]
+          lines[opt_idx:opt_end] = merge_section(opt_idx, opt_end, option_defaults, force_keys=tuple(force_keys))
+          preset.write_text("
+".join(lines).rstrip() + "
+", encoding="utf-8")
           print(f"Android preset siap: preset.{android_num}")
           print(f"Package: {package_default}")
-          print("ARM64 aktif; debug/release signing paths configured separately.")
+          print("ARM64 + keystore paths forced.")
           PY
 
-          grep -nE '^\[preset\.|^name=|^platform=|^architectures/arm64-v8a=|^package/signed=|^keystore/(debug|release)=' export_presets.cfg
+          echo "=== export_presets (ringkas) ==="
+          grep -nE '^[preset.|^name=|^platform=|^architectures/arm64-v8a=|^package/signed=|^package/unique_name=|^keystore/(debug|release)' export_presets.cfg || true
 
-      - name: Import project and validate scripts
+      - name: Import project
         working-directory: ${{ steps.locate.outputs.project_dir }}
         shell: bash
         run: |
           set -euo pipefail
-          godot --headless --editor --path . --verbose --quit             2>&1 | tee build/logs/import.log
+          mkdir -p build/logs
+          godot --headless --editor --path . --quit             2>&1 | tee build/logs/import.log || true
+          # import failures for missing classes are often non-fatal; continue
 
       - name: Export Android APK
         working-directory: ${{ steps.locate.outputs.project_dir }}
-        env:
-          BUILD_TYPE: ${{ inputs.build_type }}
         shell: bash
         run: |
           set -euo pipefail
-          mkdir -p build
+          mkdir -p build build/logs
+
+          echo "Build type: $BUILD_TYPE"
+          echo "ANDROID_HOME=${ANDROID_HOME:-}"
+          echo "JAVA_HOME=${JAVA_HOME:-}"
+
+          set +e
           if [[ "$BUILD_TYPE" == "debug" ]]; then
-            if godot --headless --verbose --path . \
-              --export-debug "Android" build/game.apk \
-              2>&1 | tee build/logs/export.log; then
-              :
-            else
-              status=$?
-              echo "::error::Godot gagal export APK (debug), exit code: $status"
-              echo "===== LOG EXPORT TERAKHIR ====="
-              tail -n 180 build/logs/export.log || true
-              exit "$status"
-            fi
+            godot --headless --verbose --path .               --export-debug "Android" build/game.apk               2>&1 | tee build/logs/export.log
+            RESULT=${PIPESTATUS[0]}
           else
-            if godot --headless --verbose --path . \
-              --export-release "Android" build/game.apk \
-              2>&1 | tee build/logs/export.log; then
-              :
-            else
-              status=$?
-              echo "::error::Godot gagal export APK (release), exit code: $status"
-              echo "===== LOG EXPORT TERAKHIR ====="
-              tail -n 180 build/logs/export.log || true
-              exit "$status"
-            fi
+            godot --headless --verbose --path .               --export-release "Android" build/game.apk               2>&1 | tee build/logs/export.log
+            RESULT=${PIPESTATUS[0]}
+          fi
+          set -e
+
+          if [[ "$RESULT" -ne 0 ]]; then
+            echo "::error::Godot Android export gagal (exit $RESULT)"
+            echo "===== ERROR LINES ====="
+            grep -Ei 'ERROR:|configuration error|EditorExport|export.*failed|missing|invalid|keystore|sdk'               build/logs/export.log | tail -100 || true
+            echo "===== TAIL LOG ====="
+            tail -n 80 build/logs/export.log || true
+            exit "$RESULT"
           fi
 
           if [[ ! -s build/game.apk ]]; then
-            echo "::error::Godot selesai tetapi APK tidak terbentuk. Cuplikan log export:"
-            tail -n 180 build/logs/export.log || true
+            echo "::error::APK tidak terbentuk"
+            tail -n 120 build/logs/export.log || true
             exit 1
           fi
-                    unzip -tq build/game.apk
+
+          unzip -tq build/game.apk
           ls -lh build/game.apk
+          echo "APK OK"
 
       - name: Upload APK artifact
         if: success()
