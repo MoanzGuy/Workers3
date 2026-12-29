@@ -1,3 +1,4 @@
+
 name: Godot 3D Build APK
 
 on:
@@ -30,92 +31,123 @@ jobs:
     container:
       image: barichello/godot-ci:4.3
     timeout-minutes: 30
+
     steps:
-      - name: Pastikan curl & unzip tersedia (image godot-ci minimal)
+      - name: Install dependencies
         shell: bash
         run: |
           set -euo pipefail
           need=""
-          command -v curl  >/dev/null 2>&1 || need="$need curl"
+          command -v curl >/dev/null 2>&1 || need="$need curl"
           command -v unzip >/dev/null 2>&1 || need="$need unzip"
           if [[ -n "$need" ]]; then
-            echo "Paket belum ada, install:$need"
-            if command -v apt-get >/dev/null 2>&1; then
-              apt-get update -qq
-              apt-get install -y -qq --no-install-recommends ca-certificates $need
-            elif command -v microdnf >/dev/null 2>&1; then
-              microdnf install -y $need
-            elif command -v apk >/dev/null 2>&1; then
-              apk add --no-cache $need
-            else
-              echo "::error::Tidak ada package manager yang dikenal (apt-get/microdnf/apk) untuk install:$need"
-              exit 1
-            fi
+            apt-get update -qq
+            apt-get install -y -qq --no-install-recommends \
+              ca-certificates curl unzip
           fi
 
-      - name: Validasi input wajib
+      - name: Validate inputs
         env:
           ZIP_URL: ${{ inputs.zip_url }}
           BUILD_TAG: ${{ inputs.tag }}
+          BUILD_TYPE: ${{ inputs.build_type }}
+        run: |
+          set -euo pipefail
+          [[ -n "$ZIP_URL" ]] || { echo "::error::ZIP URL kosong"; exit 1; }
+          [[ -n "$BUILD_TAG" ]] || { echo "::error::Tag kosong"; exit 1; }
+          [[ "$BUILD_TYPE" == "debug" || "$BUILD_TYPE" == "release" ]] || {
+            echo "::error::Build type harus debug atau release"
+            exit 1
+          }
+
+      - name: Check Godot environment
         shell: bash
         run: |
           set -euo pipefail
-          [[ -n "$ZIP_URL" ]] || { echo "::error::Input zip_url kosong."; exit 1; }
-          [[ -n "$BUILD_TAG" ]] || { echo "::error::Input tag kosong."; exit 1; }
+          godot --version
+          echo "ANDROID_HOME=${ANDROID_HOME:-not-set}"
+          echo "ANDROID_SDK_ROOT=${ANDROID_SDK_ROOT:-not-set}"
+          godot --headless --help >/dev/null
 
-      - name: Download ZIP project
+      - name: Download project
         env:
           ZIP_URL: ${{ inputs.zip_url }}
-        shell: bash
         run: |
           set -euo pipefail
-          curl --fail --location --retry 3 --retry-delay 2 "$ZIP_URL" --output project.zip
+          curl --fail --location --retry 3 \
+            --retry-delay 2 "$ZIP_URL" -o project.zip
           test -s project.zip
+          unzip -tq project.zip
 
-      - name: Extract dan cari project.godot
+      - name: Extract project
         id: locate
         shell: bash
         run: |
           set -euo pipefail
-          rm -rf workspace
           mkdir -p workspace
           unzip -q project.zip -d workspace
 
-          GPROJ="$(find workspace -type f -name project.godot -print -quit)"
+          GPROJ="$(find workspace -type f \
+            -name project.godot -print -quit)"
+
           if [[ -z "$GPROJ" ]]; then
-            echo "::error::project.godot tidak ditemukan di ZIP. Pastikan root project Godot ada di ZIP."
-            echo "Isi ZIP (maksimal 120 file):"
-            find workspace -maxdepth 5 -type f | sort | head -120
+            echo "::error::project.godot tidak ditemukan"
+            find workspace -maxdepth 5 -type f | head -120
             exit 1
           fi
+
           PROJECT_DIR="$(dirname "$GPROJ")"
           echo "project_dir=$PROJECT_DIR" >> "$GITHUB_OUTPUT"
-          echo "Project Godot ditemukan: $PROJECT_DIR"
+          echo "Project: $PROJECT_DIR"
 
-      - name: Cek export_presets.cfg
+      - name: Validate Android preset
         working-directory: ${{ steps.locate.outputs.project_dir }}
         shell: bash
         run: |
           set -euo pipefail
-          if [[ ! -f export_presets.cfg ]]; then
-            echo "::error::export_presets.cfg tidak ada. Buat preset 'Android' sekali lewat Godot editor (Project > Export) lalu commit/ikutkan ke dalam ZIP."
+
+          PRESET="export_presets.cfg"
+
+          if [[ ! -s "$PRESET" ]]; then
+            echo "::error::export_presets.cfg tidak ditemukan"
             exit 1
           fi
-          grep -q '^\[preset\.' export_presets.cfg || { echo "::error::Tidak ada preset apapun di export_presets.cfg."; exit 1; }
 
-      - name: Import project (headless)
+          if ! grep -Eq '^\[preset\.[0-9]+\]' "$PRESET"; then
+            echo "::error::Preset export tidak valid"
+            exit 1
+          fi
+
+          if ! grep -q '^platform="Android"' "$PRESET"; then
+            echo "::error::Preset Android tidak ditemukan"
+            exit 1
+          fi
+
+          if ! grep -q '^name="Android"' "$PRESET"; then
+            echo "::error::Nama preset harus Android"
+            exit 1
+          fi
+
+          if ! grep -q '^architectures/arm64-v8a=true' "$PRESET"; then
+            echo "::error::Arsitektur ARM64 belum diaktifkan"
+            exit 1
+          fi
+
+          echo "Android preset ditemukan."
+
+      - name: Import and validate project
         working-directory: ${{ steps.locate.outputs.project_dir }}
-        shell: bash
-        run: godot --headless --verbose --import || true
-
-      - name: Setup keystore release (opsional)
         shell: bash
         run: |
           set -euo pipefail
-          mkdir -p ~/.android
-          if [[ -n "${{ secrets.GODOT_KEYSTORE_BASE64 }}" ]]; then
-            echo "${{ secrets.GODOT_KEYSTORE_BASE64 }}" | base64 -d > ~/.android/release.keystore
-          fi
+
+          mkdir -p build/logs
+
+          godot --headless --editor --path . \
+            --verbose --quit \
+            2>&1 | tee build/logs/import.log
+
+          echo "Project import selesai."
 
       - name: Export APK
         working-directory: ${{ steps.locate.outputs.project_dir }}
@@ -125,17 +157,41 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p build
-          if [[ "$BUILD_TYPE" == "debug" ]]; then
-            godot --headless --export-debug "Android" build/game.apk
-          else
-            godot --headless --export-release "Android" build/game.apk
-          fi
-          test -s build/game.apk
 
-      - name: Upload APK artifact
+          if [[ "$BUILD_TYPE" == "debug" ]]; then
+            godot --headless --verbose \
+              --path . \
+              --export-debug "Android" build/game.apk \
+              2>&1 | tee build/logs/export.log
+          else
+            godot --headless --verbose \
+              --path . \
+              --export-release "Android" build/game.apk \
+              2>&1 | tee build/logs/export.log
+          fi
+
+          if [[ ! -s build/game.apk ]]; then
+            echo "::error::APK tidak berhasil dibuat"
+            exit 1
+          fi
+
+          echo "APK berhasil dibuat."
+          ls -lh build/game.apk
+
+      - name: Upload APK
+        if: success()
         uses: actions/upload-artifact@v4
         with:
           name: godot-apk-${{ inputs.tag }}
-          path: ${{ steps.locate.outputs.project_dir }}/build/*.apk
+          path: ${{ steps.locate.outputs.project_dir }}/build/game.apk
           if-no-files-found: error
-          retention-days: 1
+          retention-days: 7
+
+      - name: Upload build logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: godot-build-logs-${{ inputs.tag }}
+          path: ${{ steps.locate.outputs.project_dir }}/build/logs/
+          if-no-files-found: ignore
+          retention-days: 7
