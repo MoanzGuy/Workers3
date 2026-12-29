@@ -101,23 +101,29 @@ jobs:
           set -euo pipefail
           mkdir -p build/logs "$HOME/.android"
 
-          # Gunakan keystore rilis stabil jika owner mengaturnya di GitHub Secrets.
-          # Jika tidak, buat key sementara agar APK release tetap bisa diuji/install.
+          # Buat debug key tersendiri. Jangan pernah menimpa path release key.
+          if [[ ! -s "$HOME/.android/debug.keystore" ]]; then
+            keytool -genkeypair -v               -keystore "$HOME/.android/debug.keystore"               -storepass android -keypass android               -alias androiddebugkey -keyalg RSA -keysize 2048               -validity 10000               -dname "CN=Android Debug,O=Android,C=US"
+          fi
+          export GODOT_CI_DEBUG_KEYSTORE="$HOME/.android/debug.keystore"
+          export GODOT_CI_DEBUG_ALIAS=androiddebugkey
+          export GODOT_CI_DEBUG_PASSWORD=android
+
+          # Release key stabil hanya berasal dari GitHub Secrets.
           if [[ -n "${GODOT_KEYSTORE_BASE64:-}" ]]; then
             printf '%s' "$GODOT_KEYSTORE_BASE64" | base64 -d > "$HOME/.android/release.keystore"
             test -s "$HOME/.android/release.keystore"
-            export GODOT_CI_KEYSTORE="$HOME/.android/release.keystore"
-            export GODOT_CI_KEY_ALIAS="${GODOT_KEYSTORE_ALIAS:-androiddebugkey}"
-            export GODOT_CI_KEY_PASSWORD="${GODOT_KEYSTORE_PASSWORD:-android}"
+            export GODOT_CI_RELEASE_KEYSTORE="$HOME/.android/release.keystore"
+            export GODOT_CI_RELEASE_ALIAS="${GODOT_KEYSTORE_ALIAS:?GODOT_KEYSTORE_ALIAS secret wajib diisi saat memakai release keystore}"
+            export GODOT_CI_RELEASE_PASSWORD="${GODOT_KEYSTORE_PASSWORD:?GODOT_KEYSTORE_PASSWORD secret wajib diisi saat memakai release keystore}"
             export GODOT_CI_USE_RELEASE_KEY=1
           else
-            if [[ ! -s "$HOME/.android/debug.keystore" ]]; then
-              keytool -genkeypair -v                 -keystore "$HOME/.android/debug.keystore"                 -storepass android -keypass android                 -alias androiddebugkey -keyalg RSA -keysize 2048                 -validity 10000                 -dname "CN=Android Debug,O=Android,C=US"
-            fi
-            export GODOT_CI_KEYSTORE="$HOME/.android/debug.keystore"
-            export GODOT_CI_KEY_ALIAS=androiddebugkey
-            export GODOT_CI_KEY_PASSWORD=android
+            # Fallback untuk pengujian saja; bukan identitas signing rilis permanen.
+            export GODOT_CI_RELEASE_KEYSTORE="$HOME/.android/debug.keystore"
+            export GODOT_CI_RELEASE_ALIAS=androiddebugkey
+            export GODOT_CI_RELEASE_PASSWORD=android
             export GODOT_CI_USE_RELEASE_KEY=0
+            echo "::warning::Release memakai debug keystore sementara. Atur GODOT_KEYSTORE_BASE64, GODOT_KEYSTORE_ALIAS, dan GODOT_KEYSTORE_PASSWORD untuk rilis stabil."
           fi
 
           python3 - <<'PY'
@@ -206,12 +212,12 @@ jobs:
               "package/retain_data_on_uninstall": "false",
               "package/exclude_from_recents": "false",
               "launcher_icons/main_192x192": '"' + icon_path + '"' if icon_path else '""',
-              "keystore/debug": '"' + os.environ["GODOT_CI_KEYSTORE"] + '"',
-              "keystore/debug_user": '"' + os.environ.get("GODOT_CI_KEY_ALIAS", "androiddebugkey") + '"',
-              "keystore/debug_password": '"' + os.environ.get("GODOT_CI_KEY_PASSWORD", "android") + '"',
-              "keystore/release": '"' + os.environ["GODOT_CI_KEYSTORE"] + '"',
-              "keystore/release_user": '"' + os.environ.get("GODOT_CI_KEY_ALIAS", "androiddebugkey") + '"',
-              "keystore/release_password": '"' + os.environ.get("GODOT_CI_KEY_PASSWORD", "android") + '"',
+              "keystore/debug": '"' + os.environ["GODOT_CI_DEBUG_KEYSTORE"] + '"',
+              "keystore/debug_user": '"' + os.environ["GODOT_CI_DEBUG_ALIAS"] + '"',
+              "keystore/debug_password": '"' + os.environ["GODOT_CI_DEBUG_PASSWORD"] + '"',
+              "keystore/release": '"' + os.environ["GODOT_CI_RELEASE_KEYSTORE"] + '"',
+              "keystore/release_user": '"' + os.environ["GODOT_CI_RELEASE_ALIAS"] + '"',
+              "keystore/release_password": '"' + os.environ["GODOT_CI_RELEASE_PASSWORD"] + '"',
           }
 
           def merge_section(start, end, defaults, force_keys=()):
@@ -253,7 +259,7 @@ jobs:
           preset.write_text("\n".join(lines).rstrip() + "\n", encoding="utf-8")
           print(f"Android preset siap: preset.{android_num}")
           print(f"Package: {package_default}")
-          print("ARM64 aktif; signing CI memakai debug keystore.")
+          print("ARM64 aktif; debug/release signing paths configured separately.")
           PY
 
           grep -nE '^\[preset\.|^name=|^platform=|^architectures/arm64-v8a=|^package/signed=|^keystore/(debug|release)=' export_presets.cfg
