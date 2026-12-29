@@ -280,17 +280,37 @@ jobs:
           set -euo pipefail
           mkdir -p build
           if [[ "$BUILD_TYPE" == "debug" ]]; then
-            godot --headless --verbose --path .               --export-debug "Android" build/game.apk               2>&1 | tee build/logs/export.log
+            if godot --headless --verbose --path . \
+              --export-debug "Android" build/game.apk \
+              2>&1 | tee build/logs/export.log; then
+              :
+            else
+              status=$?
+              echo "::error::Godot gagal export APK (debug), exit code: $status"
+              echo "===== LOG EXPORT TERAKHIR ====="
+              tail -n 180 build/logs/export.log || true
+              exit "$status"
+            fi
           else
-            godot --headless --verbose --path .               --export-release "Android" build/game.apk               2>&1 | tee build/logs/export.log
+            if godot --headless --verbose --path . \
+              --export-release "Android" build/game.apk \
+              2>&1 | tee build/logs/export.log; then
+              :
+            else
+              status=$?
+              echo "::error::Godot gagal export APK (release), exit code: $status"
+              echo "===== LOG EXPORT TERAKHIR ====="
+              tail -n 180 build/logs/export.log || true
+              exit "$status"
+            fi
           fi
 
           if [[ ! -s build/game.apk ]]; then
-            echo "::error::APK tidak terbentuk. Cuplikan log export:"
+            echo "::error::Godot selesai tetapi APK tidak terbentuk. Cuplikan log export:"
             tail -n 180 build/logs/export.log || true
             exit 1
           fi
-          unzip -tq build/game.apk
+                    unzip -tq build/game.apk
           ls -lh build/game.apk
 
       - name: Upload APK artifact
